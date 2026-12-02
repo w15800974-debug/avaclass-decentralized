@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@import "@fontsource-variable/vazirmatn/wght.css";
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0f1e;
+  --panel: #111a30;
+  --panel2: #172240;
+  --line: #243153;
+  --ink: #e8edfa;
+  --mute: #8d9abb;
+  --brand: #6366f1;
+  --brand2: #8b5cf6;
+}
+.light {
+  color-scheme: light;
+  --bg: #eef1f8;
+  --panel: #ffffff;
+  --panel2: #f2f4fb;
+  --line: #d9e0ee;
+  --ink: #131a2c;
+  --mute: #5a6683;
+}
+
+@theme inline {
+  --font-sans: "Vazirmatn Variable", "Vazirmatn", Tahoma, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-panel2: var(--panel2);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-mute: var(--mute);
+  --color-brand: var(--brand);
+  --color-brand2: var(--brand2);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* technical text (codes, URLs, logs) always renders left-to-right */
+.ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+
+.glass {
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  backdrop-filter: blur(14px);
+}
+
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.7); }
+  100% { box-shadow: 0 0 0 14px rgba(245, 158, 11, 0); }
+}
+.pulse-ring {
+  animation: pulse-ring 1s ease-out infinite;
+}
+@keyframes slide-up {
+  from { transform: translateY(12px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.slide-up {
+  animation: slide-up 0.25s ease-out;
+}
+
+input[type="range"] {
+  accent-color: var(--brand);
+}
+select,
+input,
+textarea {
+  font-family: inherit;
+}

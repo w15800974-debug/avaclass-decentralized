@@ -1,0 +1,306 @@
+name: Release All Platforms
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (for example v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  # ------------------------------------------------------------------ Windows
+  windows:
+    name: Windows x64 (NSIS, MSI, Portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install web dependencies
+        run: npm ci
+      - name: Build installers (NSIS + MSI)
+        run: npx tauri build --bundles nsis,msi
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          B=src-tauri/target/release/bundle
+          mkdir -p out portable
+          cp "$(ls $B/nsis/*-setup.exe | head -n1)" out/AvaClass-Windows-x64-Setup.exe
+          cp "$(ls $B/msi/*.msi | head -n1)" out/AvaClass-Windows-x64.msi
+          cp src-tauri/target/release/avaclass.exe portable/AvaClass.exe
+          printf 'AvaClass portable build.\r\nRun AvaClass.exe - no installation required (Microsoft Edge WebView2 runtime is needed, it ships with Windows 10/11).\r\n' > portable/README.txt
+      - name: Zip portable build
+        shell: pwsh
+        run: Compress-Archive -Path portable/* -DestinationPath out/AvaClass-Windows-x64-Portable.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avaclass-windows
+          path: out/*
+          if-no-files-found: error
+
+  # -------------------------------------------------------------------- macOS
+  macos:
+    name: macOS ${{ matrix.label }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            label: AppleSilicon
+          - target: x86_64-apple-darwin
+            label: Intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+      - name: Install web dependencies
+        run: npm ci
+      - name: Build DMG (ad-hoc signed)
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: npx tauri build --target ${{ matrix.target }} --bundles dmg
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp "$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n1)" "out/AvaClass-macOS-${{ matrix.label }}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avaclass-macos-${{ matrix.label }}
+          path: out/*
+          if-no-files-found: error
+
+  # -------------------------------------------------------------------- Linux
+  linux:
+    name: Linux amd64 (deb, AppImage, rpm)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf rpm libfuse2 xdg-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install web dependencies
+        run: npm ci
+      - name: Build deb, AppImage and rpm
+        env:
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: npx tauri build --bundles deb,appimage,rpm
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          B=src-tauri/target/release/bundle
+          mkdir -p out
+          cp "$(ls $B/deb/*.deb | head -n1)" out/AvaClass-Linux-amd64.deb
+          cp "$(ls $B/appimage/*.AppImage | head -n1)" out/AvaClass-Linux-amd64.AppImage
+          cp "$(ls $B/rpm/*.rpm | head -n1)" out/AvaClass-Linux-x86_64.rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avaclass-linux
+          path: out/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ Android
+  android:
+    name: Android (APK universal / arm64-v8a / armeabi-v7a, AAB)
+    runs-on: ubuntu-latest
+    env:
+      KS_PASS: avaclass-ci-keystore-pass
+      KS_ALIAS: avaclass
+      BUILD_TOOLS: '34.0.0'
+      NDK_VERSION: '26.1.10909125'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK / NDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install web dependencies
+        run: npm ci
+      - name: Initialise Tauri Android project
+        run: npx tauri android init --ci
+      - name: Patch Android project (permissions + keep screen awake)
+        run: |
+          python3 - <<'PY'
+          import glob, re
+          manifest = 'src-tauri/gen/android/app/src/main/AndroidManifest.xml'
+          s = open(manifest, encoding='utf-8').read()
+          perms = ['CAMERA', 'RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'WAKE_LOCK', 'ACCESS_NETWORK_STATE', 'CHANGE_NETWORK_STATE', 'INTERNET']
+          add = ''.join('    <uses-permission android:name="android.permission.%s" />\n' % p for p in perms if ('android.permission.%s"' % p) not in s)
+          add += '    <uses-feature android:name="android.hardware.camera" android:required="false" />\n'
+          add += '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n'
+          s = s.replace('<application', add + '    <application', 1)
+          open(manifest, 'w', encoding='utf-8').write(s)
+
+          files = glob.glob('src-tauri/gen/android/app/src/main/java/**/MainActivity.kt', recursive=True)
+          if files:
+              f = files[0]
+              pkg = re.search(r'^package\s+([\w.]+)', open(f, encoding='utf-8').read(), re.M).group(1)
+              open(f, 'w', encoding='utf-8').write(
+                  'package %s\n\nimport android.os.Bundle\nimport android.view.WindowManager\n\n'
+                  'class MainActivity : TauriActivity() {\n'
+                  '  override fun onCreate(savedInstanceState: Bundle?) {\n'
+                  '    super.onCreate(savedInstanceState)\n'
+                  '    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)\n'
+                  '  }\n}\n' % pkg
+              )
+          PY
+      - name: Generate signing keystore
+        run: |
+          keytool -genkeypair -v -keystore "$RUNNER_TEMP/avaclass.jks" -alias "$KS_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KS_PASS" -keypass "$KS_PASS" \
+            -dname "CN=AvaClass, OU=Release, O=AvaClass, L=Tehran, C=IR"
+      - name: Build universal APK
+        run: |
+          npx tauri android build --apk --target aarch64 --target armv7 --ci
+          mkdir -p unsigned
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n1)
+          echo "Universal: $APK"
+          cp "$APK" unsigned/universal.apk
+      - name: Build split APKs (arm64-v8a, armeabi-v7a)
+        run: |
+          rm -rf src-tauri/gen/android/app/build/outputs/apk
+          npx tauri android build --apk --split-per-abi --target aarch64 --target armv7 --ci
+          find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | while read -r f; do
+            n=$(basename "$f")
+            echo "Found $n"
+            case "$n" in
+              *arm64*|*aarch64*) cp "$f" unsigned/arm64-v8a.apk ;;
+              *universal*) ;;
+              *armeabi*|*-arm-*|*arm-release*|*arm_*) cp "$f" unsigned/armeabi-v7a.apk ;;
+            esac
+          done
+          ls -la unsigned
+      - name: Build AAB
+        run: |
+          npx tauri android build --aab --target aarch64 --target armv7 --ci
+          AAB=$(find src-tauri/gen/android/app/build/outputs/bundle -name '*.aab' | head -n1)
+          echo "AAB: $AAB"
+          cp "$AAB" unsigned/app.aab
+      - name: Align and sign (zipalign + apksigner + jarsigner)
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/${BUILD_TOOLS}"
+          KS="$RUNNER_TEMP/avaclass.jks"
+          mkdir -p out aligned
+          sign_apk() {
+            local src="$1" name="$2"
+            if [ ! -f "$src" ]; then echo "::warning::missing $src"; return 0; fi
+            "$BT/zipalign" -p -f 4 "$src" "aligned/$name"
+            "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+              --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "out/$name" "aligned/$name"
+            "$BT/apksigner" verify --verbose "out/$name"
+          }
+          sign_apk unsigned/universal.apk AvaClass-Android-Universal.apk
+          sign_apk unsigned/arm64-v8a.apk AvaClass-Android-arm64-v8a.apk
+          sign_apk unsigned/armeabi-v7a.apk AvaClass-Android-armeabi-v7a.apk
+          cp unsigned/app.aab out/AvaClass-Android.aab
+          jarsigner -keystore "$KS" -storepass "$KS_PASS" -keypass "$KS_PASS" -sigalg SHA256withRSA -digestalg SHA-256 out/AvaClass-Android.aab "$KS_ALIAS"
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avaclass-android
+          path: out/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ Release
+  release:
+    name: Publish GitHub Release
+    needs: [windows, macos, linux, android]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: avaclass-*
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd release
+          ls -la
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: AvaClass ${{ env.RELEASE_TAG }}
+          files: release/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+          body: |
+            ## AvaClass (آواکلاس) — کلاس مجازی غیرمتمرکز
+
+            | Platform | Files |
+            | --- | --- |
+            | Windows x64 | `AvaClass-Windows-x64-Setup.exe`, `AvaClass-Windows-x64.msi`, `AvaClass-Windows-x64-Portable.zip` |
+            | macOS | `AvaClass-macOS-AppleSilicon.dmg`, `AvaClass-macOS-Intel.dmg` |
+            | Linux | `AvaClass-Linux-amd64.deb`, `AvaClass-Linux-amd64.AppImage`, `AvaClass-Linux-x86_64.rpm` |
+            | Android | `AvaClass-Android-Universal.apk`, `AvaClass-Android-arm64-v8a.apk`, `AvaClass-Android-armeabi-v7a.apk`, `AvaClass-Android.aab` |
+
+            macOS: برنامه امضای رسمی اپل ندارد؛ در اولین اجرا روی برنامه راست‌کلیک و «Open» را بزنید.
+            Android: نصب از منابع ناشناس را برای نصب APK فعال کنید.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
