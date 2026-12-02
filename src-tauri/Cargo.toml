@@ -1,0 +1,29 @@
+[package]
+name = "avaclass"
+version = "1.0.0"
+description = "AvaClass - Decentralized virtual classroom"
+authors = ["AvaClass"]
+edition = "2021"
+
+[lib]
+name = "avaclass_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+starship-battery = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
