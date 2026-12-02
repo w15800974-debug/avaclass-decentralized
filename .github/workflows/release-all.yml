@@ -10,6 +10,11 @@ on:
         description: 'Release tag (for example v1.0.0)'
         required: false
         default: 'v1.0.0'
+      android_only:
+        description: 'Build only the Android artifacts (re-run helper)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -26,6 +31,7 @@ jobs:
   # ------------------------------------------------------------------ Windows
   windows:
     name: Windows x64 (NSIS, MSI, Portable)
+    if: ${{ github.event.inputs.android_only != 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +69,7 @@ jobs:
   # -------------------------------------------------------------------- macOS
   macos:
     name: macOS ${{ matrix.label }}
+    if: ${{ github.event.inputs.android_only != 'true' }}
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -105,6 +112,7 @@ jobs:
   # -------------------------------------------------------------------- Linux
   linux:
     name: Linux amd64 (deb, AppImage, rpm)
+    if: ${{ github.event.inputs.android_only != 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -161,11 +169,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK / NDK packages
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}"
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then SDKM="$(ls -d $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | head -n1)"; fi
+          set +o pipefail
+          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
+          set -o pipefail
+          "$SDKM" --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-34" "build-tools;${BUILD_TOOLS}" "ndk;${NDK_VERSION}"
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
