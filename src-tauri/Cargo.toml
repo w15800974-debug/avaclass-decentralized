@@ -1,6 +1,6 @@
 [package]
 name = "avaclass"
-version = "1.0.0"
+version = "1.1.0"
 description = "AvaClass - Decentralized virtual classroom"
 authors = ["AvaClass"]
 edition = "2021"

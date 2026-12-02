@@ -23,6 +23,8 @@ export interface SigHandlers {
   onPresence(id: string, info: PeerInfo | null): void;
   onMap(map: TreeMap): void;
   onSignal(from: string, payload: any): void;
+  /** Fallback data path (chat/whiteboard/control) relayed through the signaling channel. */
+  onData(payload: string): void;
   onStatus(status: 'connecting' | 'online' | 'offline', detail?: string): void;
 }
 
@@ -34,6 +36,8 @@ export interface SignalingAdapter {
   publishPresence(info: PeerInfo): void;
   publishMap(map: TreeMap): void;
   sendSignal(to: string, payload: unknown): void;
+  /** Broadcast a raw data payload to the class through the signaling server (fallback when P2P is unavailable). */
+  sendData(payload: string): void;
   leave(): void;
 }
 
@@ -118,7 +122,7 @@ export class MqttSignaling implements SignalingAdapter {
 
   private wire(c: MqttClient) {
     const b = this.base;
-    c.subscribe([`${b}/p/+`, `${b}/map`, `${b}/s/${this.me.id}`], { qos: 0 });
+    c.subscribe([`${b}/p/+`, `${b}/map`, `${b}/s/${this.me.id}`, `${b}/d`], { qos: 0 });
     c.on('message', (topic, payload) => {
       const text = payload.toString();
       if (topic.startsWith(`${b}/p/`)) {
@@ -135,6 +139,8 @@ export class MqttSignaling implements SignalingAdapter {
         } catch {
           /* ignore */
         }
+      } else if (topic === `${b}/d`) {
+        this.h.onData(text);
       } else if (topic === `${b}/s/${this.me.id}`) {
         try {
           const m = JSON.parse(text);
@@ -177,6 +183,9 @@ export class MqttSignaling implements SignalingAdapter {
   sendSignal(to: string, payload: unknown) {
     this.client?.publish(`${this.base}/s/${to}`, JSON.stringify({ from: this.me.id, p: payload }), { qos: 1 });
   }
+  sendData(payload: string) {
+    this.client?.publish(`${this.base}/d`, payload, { retain: false, qos: 0 });
+  }
   leave() {
     this.closed = true;
     try {
@@ -197,7 +206,8 @@ type BusMsg =
   | { k: 'presence'; id: string; info: PeerInfo | null }
   | { k: 'map'; map: TreeMap }
   | { k: 'sig'; from: string; to: string; p: unknown }
-  | { k: 'hello'; id: string };
+  | { k: 'hello'; id: string }
+  | { k: 'data'; raw: string };
 
 abstract class BusSignaling implements SignalingAdapter {
   abstract readonly kind: SignalingKind;
@@ -256,6 +266,9 @@ abstract class BusSignaling implements SignalingAdapter {
       case 'sig':
         if (m.to === this.me.id) this.h.onSignal(m.from, m.p);
         break;
+      case 'data':
+        if (typeof m.raw === 'string') this.h.onData(m.raw);
+        break;
       case 'hello':
         if (m.id !== this.me.id) {
           if (this.last) this.emit({ k: 'presence', id: this.me.id, info: this.last });
@@ -275,6 +288,9 @@ abstract class BusSignaling implements SignalingAdapter {
   }
   sendSignal(to: string, payload: unknown) {
     this.emit({ k: 'sig', from: this.me.id, to, p: payload });
+  }
+  sendData(payload: string) {
+    this.emit({ k: 'data', raw: payload });
   }
   leave() {
     if (this.timer) clearInterval(this.timer);

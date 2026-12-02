@@ -26,6 +26,10 @@ export interface PeerInfo {
   parent: string | null;
   joinedAt: number;
   native: boolean;
+  /** engine exposes WebRTC (false => fallback-only receiver) */
+  rtc?: boolean;
+  /** live transport status, used to decide whether messages need the fallback path */
+  tp?: 'none' | 'p2p' | 'fallback';
   sim?: boolean;
 }
 

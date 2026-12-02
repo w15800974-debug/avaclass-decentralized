@@ -1,5 +1,5 @@
 import { useApp, defaultCls } from '../store';
-import { detectOS, isTauri, readHardware, connectionDownlinkMbps, keepAwake } from '../lib/platform';
+import { detectOS, isTauri, readHardware, connectionDownlinkMbps, keepAwake, hasWebRTC } from '../lib/platform';
 import { sha256Hex, uid } from '../lib/util';
 import { applyWbOp, canWrite, isPageOp, mergeWb, type WbOp } from '../lib/wb';
 import { media, QUALITY } from './media';
@@ -13,8 +13,28 @@ import {
 import { buildTree, treeEquals } from './tree';
 import type { AttRec, ChatMsg, ClassState, Msg, PeerInfo, TreeMap } from './types';
 
+export { hasWebRTC };
+
 const HB_MS = 2000;
-const HB_TIMEOUT = 4200;
+const HB_TIMEOUT = 10000;
+const CONNECT_TIMEOUT = 20000;
+/** fallback (signaling) data path limits */
+const FB_FRAG = 24000;
+const FB_CHUNK = 24 * 1024;
+const FB_FILE_MAX = 1024 * 1024;
+
+const b64enc = (u: Uint8Array): string => {
+  let bin = '';
+  for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
+const b64dec = (b: string): Uint8Array => {
+  const bin = atob(b);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+};
+const errText = (e: unknown): string => (e instanceof Error ? `${e.name}: ${e.message}` : String(e));
 const FRAG = 48000;
 const CHUNK = 32 * 1024;
 
@@ -56,14 +76,18 @@ class Link {
     public dir: 'up' | 'down',
     public lid: string,
     public pc: RTCPeerConnection,
-    public dc: RTCDataChannel,
+    public dc: RTCDataChannel | null = null,
   ) {
+    if (dc) this.setDc(dc);
+  }
+  setDc(dc: RTCDataChannel) {
+    this.dc = dc;
     dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = 1024 * 1024;
     dc.onbufferedamountlow = () => this.drain();
   }
   send(data: string | ArrayBuffer) {
-    if (this.closed || this.dc.readyState !== 'open') return;
+    if (this.closed || !this.dc || this.dc.readyState !== 'open') return;
     if (typeof data === 'string' && data.length > FRAG) {
       const fid = uid(8);
       const n = Math.ceil(data.length / FRAG);
@@ -75,7 +99,7 @@ class Link {
     this.push(data);
   }
   private push(data: string | ArrayBuffer) {
-    if (this.queue.length || this.dc.bufferedAmount > 4 * 1024 * 1024) {
+    if (this.queue.length || (this.dc?.bufferedAmount ?? 0) > 4 * 1024 * 1024) {
       this.queue.push(data);
       return;
     }
@@ -83,16 +107,16 @@ class Link {
   }
   private raw(data: string | ArrayBuffer) {
     try {
-      this.dc.send(data as string);
+      this.dc?.send(data as string);
     } catch {
       /* channel closing */
     }
   }
   private drain() {
-    while (this.queue.length && this.dc.bufferedAmount < 2 * 1024 * 1024) this.raw(this.queue.shift()!);
+    while (this.queue.length && (this.dc?.bufferedAmount ?? 0) < 2 * 1024 * 1024) this.raw(this.queue.shift()!);
   }
   get buffered() {
-    return this.dc.bufferedAmount + this.queue.length * 1024;
+    return (this.dc?.bufferedAmount ?? 0) + this.queue.length * 1024;
   }
 }
 
@@ -147,6 +171,13 @@ export class ClassEngine {
   private incoming = new Map<string, { parts: ArrayBuffer[]; got: number; meta: ChatMsg; to?: string; last: number }>();
   private pingAcks = new Set<string>();
   private probeSent = 0;
+  private noRtcLogged = false;
+  private dataFrags = new Map<string, { n: number; got: number; parts: string[]; ts: number }>();
+  private fbSynced = false;
+  private fbSyncReqAt = 0;
+  private fbSyncServed = new Map<string, number>();
+  private noLinkSince = Date.now();
+  private lastTp: 'none' | 'p2p' | 'fallback' | '' = '';
   onLaser: ((d: { x: number; y: number; page: string; color: string; name: string }, from: string) => void) | null = null;
 
   /* ============================ lifecycle ============================ */
@@ -182,8 +213,14 @@ export class ClassEngine {
       parent: null,
       joinedAt: Date.now(),
       native: isTauri,
+      rtc: hasWebRTC(),
+      tp: 'none',
     };
+    // devices without WebRTC are pure receivers on the fallback path (never tree relays)
+    if (!this.me.rtc) this.me.share = 0;
     this.me.score = NodeScorer.score(this.me);
+    this.noLinkSince = Date.now();
+    this.fbSynced = false;
     const k = s.settings.k;
     useApp.setState({
       session,
@@ -196,13 +233,18 @@ export class ClassEngine {
       attendance: this.isTeacher ? this.loadAtt(session.code) : {},
       teacherOnline: this.isTeacher,
       logs: [],
+      transport: 'none',
     });
+    if (!this.me.rtc) {
+      store().log('⚠ موتور وب این دستگاه WebRTC ندارد؛ اتصال مستقیم P2P ممکن نیست و چت/تخته/کنترل کلاس از مسیر پشتیبان (سیگنالینگ) انجام می‌شود.');
+    }
 
     this.base = 'avaclass/v1/' + (await sha256Hex(`${session.code}|${session.password}`)).slice(0, 32);
     const handlers: SigHandlers = {
       onPresence: (id, info) => this.onPresence(id, info),
       onMap: (m) => this.onMapMsg(m),
       onSignal: (from, p) => this.onSignal(from, p),
+      onData: (payload) => this.onData(payload),
       onStatus: (st, detail) => {
         const cur = store().conn;
         useApp.setState({
@@ -246,6 +288,7 @@ export class ClassEngine {
     this.timers.push(setInterval(() => this.tickHardware(), 5000));
     this.timers.push(setInterval(() => this.tickEnsure(), 1500));
     this.timers.push(setInterval(() => this.cleanup(), 20000));
+    this.timers.push(setInterval(() => this.tickTransport(), 1500));
     if (this.isTeacher) {
       this.timers.push(setInterval(() => this.tickTeacher(), 1000));
       this.sig.publishPresence(this.me);
@@ -280,6 +323,9 @@ export class ClassEngine {
     this.remote = {};
     this.currentMap = null;
     this.mapRev = 0;
+    this.dataFrags.clear();
+    this.fbSyncServed.clear();
+    this.lastTp = '';
     if (resetUi) {
       useApp.setState({
         phase: 'login',
@@ -293,6 +339,7 @@ export class ClassEngine {
         recording: 'idle',
         tab: 'stage',
         conn: { status: 'idle', detail: '', endpoint: '', kind: '' },
+        transport: 'none',
       });
     }
   }
@@ -398,11 +445,19 @@ export class ClassEngine {
     return new RTCPeerConnection({ iceServers: this.iceServers(), iceCandidatePoolSize: 2 });
   }
 
+  private logRtcMissing() {
+    if (this.noRtcLogged) return;
+    this.noRtcLogged = true;
+    store().log('WebRTC در این دستگاه در دسترس نیست (RTCPeerConnection تعریف نشده)؛ فقط مسیر پشتیبان سیگنالینگ برای چت و تخته فعال است. برای صدا و تصویر زنده از Chrome استفاده کنید.');
+  }
+
+  private logErr(ctx: string, e: unknown) {
+    store().log(`خطا در ${ctx}: ${errText(e)}`);
+  }
+
   private wireLink(link: Link) {
-    const { pc, dc } = link;
-    dc.onopen = () => this.onLinkOpen(link);
-    dc.onclose = () => this.failLink(link, 'dc-close');
-    dc.onmessage = (ev) => this.onWire(link, ev.data as string | ArrayBuffer);
+    const { pc } = link;
+    if (link.dc) this.attachDc(link, link.dc);
     pc.onicecandidate = (ev) => {
       if (ev.candidate) this.sig?.sendSignal(link.peerId, { k: 'ice', kind: 'tree', lid: link.lid, cand: ev.candidate.toJSON() });
     };
@@ -417,27 +472,51 @@ export class ClassEngine {
     };
   }
 
+  private attachDc(link: Link, dc: RTCDataChannel) {
+    link.setDc(dc);
+    dc.onopen = () => this.onLinkOpen(link);
+    dc.onclose = () => this.failLink(link, 'dc-close');
+    dc.onerror = (ev) => {
+      const err = (ev as unknown as { error?: unknown }).error;
+      store().log(`خطای کانال داده با «${this.nameOf(link.peerId)}»: ${err ? errText(err) : 'نامشخص'}`);
+    };
+    dc.onmessage = (ev) => this.onWire(link, ev.data as string | ArrayBuffer);
+    if (dc.readyState === 'open') this.onLinkOpen(link);
+  }
+
   /** child -> parent: three recvonly media slots (mixed audio, camera, screen) + control channel */
   private async connectUp(peerId: string) {
     if (!this.sig || !this.running) return;
+    if (!hasWebRTC()) {
+      this.logRtcMissing();
+      return;
+    }
     if (this.pendingUp) this.closeLink(this.pendingUp);
-    const pc = this.makePc();
-    const dc = pc.createDataChannel('ctrl', { negotiated: true, id: 0 });
-    pc.addTransceiver('audio', { direction: 'recvonly' });
-    pc.addTransceiver('video', { direction: 'recvonly' });
-    pc.addTransceiver('video', { direction: 'recvonly' });
-    const link = new Link(peerId, 'up', uid(8), pc, dc);
+    let link: Link;
+    let pc: RTCPeerConnection;
+    try {
+      pc = this.makePc();
+      const dc = pc.createDataChannel('ctrl');
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      link = new Link(peerId, 'up', uid(8), pc, dc);
+    } catch (e) {
+      this.logErr('ساخت اتصال P2P به والد', e);
+      return;
+    }
     this.pendingUp = link;
     this.wireLink(link);
     link.timer = setTimeout(() => {
       if (!link.open) this.failLink(link, 'timeout');
-    }, 9000);
+    }, CONNECT_TIMEOUT);
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       this.sig.sendSignal(peerId, { k: 'offer', kind: 'tree', lid: link.lid, sdp: offer.sdp });
       store().log(`درخواست اتصال به والد ${this.nameOf(peerId)}`);
-    } catch {
+    } catch (e) {
+      this.logErr('ارسال Offer', e);
       this.failLink(link, 'offer-error');
     }
   }
@@ -445,32 +524,53 @@ export class ClassEngine {
   private async acceptOffer(from: string, p: { lid: string; sdp: string }) {
     if (!this.sig) return;
     const reject = () => this.sig?.sendSignal(from, { k: 'reject', kind: 'tree', lid: p.lid });
+    if (!hasWebRTC()) {
+      this.logRtcMissing();
+      return reject();
+    }
     if (Date.now() < this.crashedUntil) return;
     if (!this.isTeacher && this.me.share === 0) return reject();
     const cap = this.isTeacher ? 64 : store().settings.k + 3;
     if (this.downs.size >= cap && !this.downs.has(from)) return reject();
     const old = this.downs.get(from);
     if (old) this.closeLink(old);
-    const pc = this.makePc();
-    const dc = pc.createDataChannel('ctrl', { negotiated: true, id: 0 });
-    const link = new Link(from, 'down', p.lid, pc, dc);
+    let pc: RTCPeerConnection;
+    try {
+      pc = this.makePc();
+    } catch (e) {
+      this.logErr('ساخت اتصال P2P برای فرزند', e);
+      return reject();
+    }
+    const link = new Link(from, 'down', p.lid, pc, null);
+    pc.ondatachannel = (ev) => {
+      if (!link.closed) this.attachDc(link, ev.channel);
+    };
     this.downs.set(from, link);
     this.wireLink(link);
     link.timer = setTimeout(() => {
       if (!link.open) this.failLink(link, 'timeout');
-    }, 12000);
+    }, CONNECT_TIMEOUT);
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp: p.sdp });
       link.remoteSet = true;
-      pc.getTransceivers().slice(0, 3).forEach((t, i) => {
-        t.direction = 'sendonly';
-        t.sender.replaceTrack(this.slotTrack(i as 0 | 1 | 2)).catch(() => undefined);
-      });
+      const trs = pc.getTransceivers().filter((t) => t.receiver.track?.kind === 'audio' || t.receiver.track?.kind === 'video').slice(0, 3);
+      for (let i = 0; i < trs.length; i++) {
+        const t = trs[i];
+        try {
+          t.direction = 'sendonly';
+          const track = this.slotTrack(i as 0 | 1 | 2);
+          // await replaceTrack BEFORE createAnswer; with no media yet the slot stays empty (filled later via refreshDownlinks)
+          if (track) await t.sender.replaceTrack(track);
+        } catch (e) {
+          this.logErr(`تنظیم ترنسیور ${i}`, e);
+        }
+      }
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       this.sig.sendSignal(from, { k: 'answer', kind: 'tree', lid: link.lid, sdp: answer.sdp });
-      for (const c of link.pendingIce.splice(0)) await pc.addIceCandidate(c).catch(() => undefined);
-    } catch {
+      for (const c of link.pendingIce.splice(0)) await pc.addIceCandidate(c).catch((e) => this.logErr('ICE', e));
+    } catch (e) {
+      this.logErr('پذیرش Offer', e);
       this.failLink(link, 'answer-error');
     }
   }
@@ -489,7 +589,7 @@ export class ClassEngine {
       if (p.k === 'answer') {
         await link.pc.setRemoteDescription({ type: 'answer', sdp: p.sdp });
         link.remoteSet = true;
-        for (const c of link.pendingIce.splice(0)) await link.pc.addIceCandidate(c).catch(() => undefined);
+        for (const c of link.pendingIce.splice(0)) await link.pc.addIceCandidate(c).catch((e) => this.logErr('ICE', e));
       } else if (p.k === 'ice') {
         if (link.remoteSet) await link.pc.addIceCandidate(p.cand).catch(() => undefined);
         else link.pendingIce.push(p.cand);
@@ -497,8 +597,8 @@ export class ClassEngine {
         this.bad.set(from, Date.now() + 15000);
         this.failLink(link, 'rejected');
       }
-    } catch {
-      /* ignore malformed signal */
+    } catch (e) {
+      this.logErr(`پردازش سیگنال ${p?.k ?? ''}`, e);
     }
   }
 
@@ -516,6 +616,7 @@ export class ClassEngine {
       this.me.parent = link.peerId;
       this.bad.clear();
       this.buildRemoteStreams();
+      this.fbSynced = true;
       this.sendLocal(link, '_sync-req', {});
       this.sendProbe(link);
       if (this.healStart) {
@@ -532,6 +633,7 @@ export class ClassEngine {
       this.refreshDownlinks();
     }
     this.pushMe();
+    this.tickTransport();
   }
 
   private failLink(link: Link, reason: string) {
@@ -545,6 +647,7 @@ export class ClassEngine {
     if (!wasUp || !this.running) return;
     if (link === this.up) {
       this.up = null;
+      this.noLinkSince = Date.now();
       this.me.parent = null;
       this.remote = {};
       useApp.setState((s) => ({ mediaVersion: s.mediaVersion + 1 }));
@@ -567,8 +670,10 @@ export class ClassEngine {
     if (link.timer) clearTimeout(link.timer);
     if (link.discTimer) clearTimeout(link.discTimer);
     try {
-      link.dc.onclose = null;
-      link.dc.close();
+      if (link.dc) {
+        link.dc.onclose = null;
+        link.dc.close();
+      }
     } catch {
       /* ignore */
     }
@@ -580,11 +685,12 @@ export class ClassEngine {
     }
     if (link.dir === 'down' && this.downs.get(link.peerId) === link) this.downs.delete(link.peerId);
     this.pushMe();
+    if (this.running) setTimeout(() => this.tickTransport(), 0);
   }
 
   /** Self-healing: standby parent first, then the root. */
   private heal() {
-    if (!this.running || this.isTeacher || this.up || this.pendingUp || Date.now() < this.crashedUntil) return;
+    if (!this.running || this.isTeacher || this.up || this.pendingUp || Date.now() < this.crashedUntil || !hasWebRTC()) return;
     const now = Date.now();
     const alive = (id: string | null) =>
       !!id && id !== this.me.id && (id === this.teacherId || this.presence.has(id)) && (this.bad.get(id) ?? 0) < now;
@@ -607,6 +713,10 @@ export class ClassEngine {
   /** periodic: make sure we have a parent that matches the map */
   private tickEnsure() {
     if (!this.running || this.isTeacher || Date.now() < this.crashedUntil) return;
+    if (!hasWebRTC()) {
+      this.logRtcMissing();
+      return;
+    }
     if (!this.teacherId || !this.presence.has(this.teacherId)) return;
     const map = this.currentMap ?? store().map;
     const want = map?.nodes[this.me.id]?.p ?? null;
@@ -703,11 +813,42 @@ export class ClassEngine {
     this.deliver(msg, payload);
   }
 
+  /** true when a message must ALSO travel over the signaling fallback path */
+  private needFallback(): boolean {
+    if (!this.sig) return false;
+    if (!hasWebRTC() || this.openLinks().length === 0) return true;
+    for (const p of this.presence.values()) {
+      if (p.sim) continue;
+      if (p.tp !== 'p2p') return true; // peer without a direct P2P tree link (or old client)
+    }
+    return false;
+  }
+
+  /** Send a raw string over the signaling data topic, fragmenting big payloads. */
+  private sendFallback(s: string) {
+    const sig = this.sig;
+    if (!sig) return;
+    try {
+      if (s.length <= FB_FRAG) {
+        sig.sendData(s);
+        return;
+      }
+      const fid = uid(8);
+      const n = Math.ceil(s.length / FB_FRAG);
+      for (let i = 0; i < n; i++) {
+        sig.sendData(JSON.stringify({ id: fid + i, from: this.me.id, t: '_frag', ts: Date.now(), d: { fid, i, n, s: s.slice(i * FB_FRAG, (i + 1) * FB_FRAG) } }));
+      }
+    } catch (e) {
+      this.logErr('ارسال روی مسیر پشتیبان', e);
+    }
+  }
+
   broadcast(t: string, d: unknown, to?: string) {
     const msg: Msg = { id: uid(12), from: this.me.id, t, to, d, ts: Date.now() };
     this.seen.set(msg.id, Date.now());
     const s = JSON.stringify(msg);
     for (const l of this.openLinks()) l.send(s);
+    if (this.needFallback()) this.sendFallback(s);
   }
 
   private broadcastBin(t: string, id: string, d: unknown, payload: Uint8Array, to?: string) {
@@ -715,6 +856,102 @@ export class ClassEngine {
     this.seen.set(id, Date.now());
     const buf = encodeBin(msg, payload);
     for (const l of this.openLinks()) l.send(buf);
+  }
+
+  /* ----------------------- fallback receive path ----------------------- */
+  private onData(payload: string) {
+    if (!this.running || typeof payload !== 'string') return;
+    try {
+      let msg = JSON.parse(payload) as Msg;
+      if (!msg || typeof msg.t !== 'string') return;
+      if (msg.from === this.me.id) return;
+      if (msg.t === '_frag') {
+        const { fid, i, n, s } = msg.d as { fid: string; i: number; n: number; s: string };
+        let f = this.dataFrags.get(fid);
+        if (!f) this.dataFrags.set(fid, (f = { n, got: 0, parts: new Array(n), ts: Date.now() }));
+        if (f.parts[i] === undefined) {
+          f.parts[i] = s;
+          f.got++;
+        }
+        if (f.got < f.n) return;
+        this.dataFrags.delete(fid);
+        msg = JSON.parse(f.parts.join('')) as Msg;
+        if (!msg || typeof msg.t !== 'string') return;
+      }
+      if (msg.t === '_dsync-req') {
+        this.serveFallbackSync(msg.from);
+        return;
+      }
+      if (msg.t === '_dsync-res') {
+        if (msg.to === this.me.id) {
+          this.fbSynced = true;
+          this.applySnapshot(msg.d);
+          store().log('همگام‌سازی اولیه (تاریخچه چت، وضعیت کلاس و تخته) از مسیر پشتیبان دریافت شد.');
+        }
+        return;
+      }
+      if (msg.t.startsWith('_')) return;
+      if (msg.id) {
+        if (this.seen.has(msg.id)) return;
+        this.seen.set(msg.id, Date.now());
+      }
+      if (msg.t === 'chunk-b64') {
+        const { fid, i, b } = msg.d as { fid: string; i: number; b: string };
+        const bytes = b64dec(b);
+        const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+        void this.onChunk({ ...msg, t: 'chunk', d: { fid, i, to: msg.to } }, buf);
+        return;
+      }
+      this.deliver(msg);
+    } catch (e) {
+      this.logErr('پردازش پیام مسیر پشتیبان', e);
+    }
+  }
+
+  private requestFallbackSync() {
+    if (!this.sig) return;
+    this.fbSyncReqAt = Date.now();
+    this.sendFallback(JSON.stringify({ id: '', from: this.me.id, t: '_dsync-req', ts: Date.now(), d: {} } satisfies Msg));
+  }
+
+  private serveFallbackSync(to: string) {
+    // the teacher is the source of truth for class state, chat history and whiteboard
+    if (!this.isTeacher || !this.sig) return;
+    const now = Date.now();
+    if (now - (this.fbSyncServed.get(to) ?? 0) < 4000) return;
+    this.fbSyncServed.set(to, now);
+    this.sendFallback(JSON.stringify({ id: '', from: this.me.id, t: '_dsync-res', to, ts: now, d: this.snapshot() } satisfies Msg));
+  }
+
+  /* ----------------------- transport status ----------------------- */
+  private computeTransport(): 'none' | 'p2p' | 'fallback' {
+    if (!this.running || !this.sig) return 'none';
+    if (this.openLinks().length > 0) return 'p2p';
+    if (!hasWebRTC()) return 'fallback';
+    if (this.isTeacher) {
+      const peers = [...this.presence.values()].filter((p) => !p.isTeacher && !p.sim);
+      return peers.length === 0 ? 'p2p' : 'fallback';
+    }
+    return Date.now() - this.noLinkSince < CONNECT_TIMEOUT ? 'none' : 'fallback';
+  }
+
+  private tickTransport() {
+    if (!this.running) return;
+    const tp = this.computeTransport();
+    if (store().transport !== tp) useApp.setState({ transport: tp });
+    if (tp !== this.lastTp) {
+      const prev = this.lastTp;
+      this.lastTp = tp;
+      this.me.tp = tp;
+      store().log(`وضعیت انتقال داده: ${tp === 'p2p' ? 'P2P مستقیم' : tp === 'fallback' ? 'حالت پشتیبان (سیگنالینگ)' : 'در حال اتصال P2P'}`);
+      this.sig?.publishPresence(this.me);
+      if (tp === 'fallback' && prev === 'p2p') this.fbSynced = false;
+      this.pushMe();
+    }
+    // initial snapshot via the fallback path for peers without a P2P parent
+    if (!this.isTeacher && tp !== 'p2p' && !this.fbSynced && this.presence.has(this.teacherId) && Date.now() - this.fbSyncReqAt > 4000) {
+      if (tp === 'fallback' || !hasWebRTC() || Date.now() - this.startedAt > 2500) this.requestFallbackSync();
+    }
   }
 
   private onLocal(link: Link, msg: Msg, payload?: ArrayBuffer) {
@@ -892,7 +1129,8 @@ export class ClassEngine {
 
   private recomputeTree(force = false) {
     const k = store().cls.k;
-    const peers = [...this.roster.values()].filter((p) => this.presence.has(p.id));
+    // peers without WebRTC live only on the fallback path and never take a tree slot
+    const peers = [...this.roster.values()].filter((p) => this.presence.has(p.id) && p.rtc !== false);
     this.mapRev++;
     const next = buildTree(this.me.id, peers, k, this.currentMap, this.mapRev);
     if (!force && treeEquals(this.currentMap, next)) return false;
@@ -1176,10 +1414,20 @@ export class ClassEngine {
     const s = store();
     if (!this.isTeacher && !s.cls.chatOpen) return s.toast('گفتگوی کلاس بسته است.', 'err');
     if (file.size > 64 * 1024 * 1024) return s.toast('حداکثر حجم فایل ۶۴ مگابایت است.', 'err');
+    const p2pOpen = this.openLinks().length > 0;
+    const viaFallback = this.needFallback();
+    if (viaFallback && file.size > FB_FILE_MAX) {
+      if (!p2pOpen) {
+        return s.toast('ارسال فایل بزرگ‌تر از ۱ مگابایت نیازمند اتصال مستقیم P2P یا تنظیم سرور TURN است. اتصال P2P هنوز برقرار نیست.', 'err');
+      }
+      s.toast('فایل بزرگ فقط برای کاربرانِ دارای اتصال مستقیم P2P ارسال می‌شود؛ کاربران حالت پشتیبان آن را دریافت نمی‌کنند (نیازمند P2P یا TURN).', 'info');
+    }
+    const fbFile = viaFallback && file.size <= FB_FILE_MAX;
     const buf = await file.arrayBuffer();
     const sha = await sha256Hex(buf);
     const fid = uid(10);
-    const chunks = Math.max(1, Math.ceil(buf.byteLength / CHUNK));
+    const chunkSize = p2pOpen && !fbFile ? CHUNK : FB_CHUNK;
+    const chunks = Math.max(1, Math.ceil(buf.byteLength / chunkSize));
     const meta: ChatMsg = {
       id: uid(12),
       from: this.me.id,
@@ -1198,7 +1446,14 @@ export class ClassEngine {
     const u8 = new Uint8Array(buf);
     for (let i = 0; i < chunks; i++) {
       while (this.openLinks().some((l) => l.buffered > 2 * 1024 * 1024)) await new Promise((r) => setTimeout(r, 15));
-      this.broadcastBin('chunk', `${fid}:${i}`, { fid, i, to }, u8.subarray(i * CHUNK, (i + 1) * CHUNK), to);
+      const part = u8.subarray(i * chunkSize, (i + 1) * chunkSize);
+      if (p2pOpen) this.broadcastBin('chunk', `${fid}:${i}`, { fid, i, to }, part, to);
+      if (fbFile) {
+        // base64 chunks over the signaling fallback (same id => receivers dedupe against the P2P copy)
+        this.seen.set(`${fid}:${i}`, Date.now());
+        this.sendFallback(JSON.stringify({ id: `${fid}:${i}`, from: this.me.id, t: 'chunk-b64', to, d: { fid, i, to, b: b64enc(part) }, ts: Date.now() } satisfies Msg));
+        await new Promise((r) => setTimeout(r, 40));
+      }
       if (i % 8 === 0) {
         patch({ progress: (i + 1) / chunks });
         await new Promise((r) => setTimeout(r, 0));
@@ -1270,7 +1525,7 @@ export class ClassEngine {
   refreshDownlinks() {
     this.downs.forEach((l) => {
       l.pc.getTransceivers().slice(0, 3).forEach((t, i) => {
-        if (t.sender) t.sender.replaceTrack(this.slotTrack(i as 0 | 1 | 2)).catch(() => undefined);
+        if (t.sender) t.sender.replaceTrack(this.slotTrack(i as 0 | 1 | 2)).catch((e) => this.logErr('replaceTrack', e));
       });
     });
     this.applySenderParams();
@@ -1305,6 +1560,11 @@ export class ClassEngine {
   /* ============================ student voice (back-channel) ============================ */
   private async startVoice() {
     if (this.voice || this.isTeacher || !this.sig || !this.teacherId) return;
+    if (!hasWebRTC()) {
+      this.logRtcMissing();
+      store().toast('این دستگاه از WebRTC پشتیبانی نمی‌کند؛ برای صحبت از نسخه وب در Chrome استفاده کنید.', 'err');
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -1339,7 +1599,8 @@ export class ClassEngine {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       this.sig.sendSignal(this.teacherId, { k: 'offer', kind: 'voice', lid: v.lid, sdp: offer.sdp });
-    } catch {
+    } catch (e) {
+      this.logErr('شروع میکروفون/اتصال صدا', e);
       store().toast('دسترسی به میکروفون ممکن نشد.', 'err');
     }
   }
@@ -1361,6 +1622,11 @@ export class ClassEngine {
   private async onVoiceSignal(from: string, p: any) {
     if (this.isTeacher) {
       if (p.k === 'offer') {
+        if (!hasWebRTC()) {
+          this.logRtcMissing();
+          this.sig?.sendSignal(from, { k: 'reject', kind: 'voice', lid: p.lid });
+          return;
+        }
         if (!store().cls.speakers.includes(from)) {
           this.sig?.sendSignal(from, { k: 'reject', kind: 'voice', lid: p.lid });
           return;
@@ -1494,6 +1760,7 @@ export class ClassEngine {
   private cleanup() {
     const now = Date.now();
     for (const [k, t] of this.seen) if (now - t > 90000) this.seen.delete(k);
+    for (const [k, f] of this.dataFrags) if (now - f.ts > 60000) this.dataFrags.delete(k);
     for (const [fid, inc] of this.incoming) {
       if (now - inc.last > 60000) {
         this.incoming.delete(fid);

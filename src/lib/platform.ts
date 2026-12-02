@@ -164,3 +164,8 @@ if (typeof document !== 'undefined') {
     if (wakeWanted && document.visibilityState === 'visible') acquireWake();
   });
 }
+
+/** True when the embedded web engine exposes WebRTC (false on WebKitGTK builds without WebRTC). */
+export function hasWebRTC(): boolean {
+  return typeof RTCPeerConnection !== 'undefined';
+}

@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
-  BarChart3, ClipboardCheck, Copy, LogOut, MessageSquare, MoreHorizontal, Moon, Network as NetIcon, PenTool, Presentation, Settings as SettingsIcon, Sun, Users, Wifi, WifiOff, X, Loader2,
+  BarChart3, ClipboardCheck, Copy, LogOut, MessageSquare, MoreHorizontal, Moon, Network as NetIcon, PenTool, Presentation, Settings as SettingsIcon, Sun, Users, Wifi, WifiOff, X, Loader2, Radio, ShieldCheck, Info,
 } from 'lucide-react';
 import { useApp, type TabKey } from '../store';
 import { engine } from '../p2p/engine';
 import { Btn, OsBadge } from './ui';
 import { cn } from '../utils/cn';
 import { toFa } from '../lib/util';
+import { hasWebRTC } from '../lib/platform';
 import Stage from './Stage';
 import Whiteboard from './Whiteboard';
 import Chat from './Chat';
@@ -49,6 +50,14 @@ export default function Shell() {
     }
   })();
   const peerCount = Object.keys(s.peers).length;
+  const rtcOk = hasWebRTC();
+  const tp = s.transport;
+  const tpView =
+    tp === 'p2p'
+      ? { cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400', label: 'P2P متصل', short: 'P2P', icon: <ShieldCheck className="h-3.5 w-3.5" />, tip: 'اتصال مستقیم همتا‌به‌همتا برقرار است' }
+      : tp === 'fallback'
+        ? { cls: 'border-sky-500/40 bg-sky-500/10 text-sky-300', label: 'حالت پشتیبان (چت و تخته فعال)', short: 'پشتیبان', icon: <Radio className="h-3.5 w-3.5" />, tip: 'چت، تخته و کنترل کلاس از مسیر پشتیبان سیگنالینگ همگام می‌شوند؛ صدا و تصویر زنده نیازمند P2P است' }
+        : { cls: 'border-amber-500/40 bg-amber-500/10 text-amber-300', label: 'در حال اتصال P2P', short: 'اتصال…', icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />, tip: 'در حال برقراری اتصال مستقیم؛ تا آن زمان چت و تخته از مسیر پشتیبان کار می‌کنند' };
 
   const mainTab: TabKey = desktop && (s.tab === 'chat' || s.tab === 'people') ? 'stage' : s.tab;
   const content = (() => {
@@ -94,6 +103,13 @@ export default function Shell() {
           <span>{online ? 'آنلاین' : s.conn.status === 'offline' ? 'قطع؛ در حال اتصال مجدد' : 'در حال اتصال'}</span>
           {online && <span className="ltr font-mono opacity-80">{s.conn.kind}·{host}</span>}
         </div>
+        {online && (
+          <div title={tpView.tip} className={cn('flex items-center gap-1.5 rounded-xl border px-2 py-1.5 text-[11px]', tpView.cls)}>
+            {tpView.icon}
+            <span className="hidden sm:inline">{tpView.label}</span>
+            <span className="sm:hidden">{tpView.short}</span>
+          </div>
+        )}
         <div className="flex-1" />
         {s.me && (
           <div className="hidden items-center gap-2 lg:flex">
@@ -111,6 +127,12 @@ export default function Shell() {
       {!s.teacherOnline && !isTeacher && (
         <div className="flex items-center justify-center gap-2 bg-amber-500/15 px-3 py-1.5 text-xs text-amber-300">
           <Loader2 className="h-3.5 w-3.5 animate-spin" /> در انتظار ورود معلم به کلاس…
+        </div>
+      )}
+      {!rtcOk && (
+        <div className="flex items-center justify-center gap-2 bg-sky-500/15 px-3 py-1.5 text-center text-xs leading-5 text-sky-200">
+          <Info className="h-4 w-4 shrink-0" />
+          <span>چت و تخته از مسیر پشتیبان فعال هستند؛ برای صدا و تصویر زنده روی لینوکس از نسخه وب در Chrome استفاده کنید.</span>
         </div>
       )}
       {s.cls.ended && !isTeacher && <div className="bg-rose-500/20 px-3 py-1.5 text-center text-xs text-rose-200">این کلاس توسط معلم پایان یافته است.</div>}

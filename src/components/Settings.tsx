@@ -71,8 +71,14 @@ export function SignalingForm({ draft, setDraft }: { draft: Settings; setDraft: 
       </Field>
       <div className="rounded-xl border border-line p-3">
         <div className="mb-2 flex items-center gap-2 text-xs font-medium text-mute">
-          <KeyRound className="h-4 w-4" /> سرور TURN اختیاری (برای شبکه‌های Symmetric NAT)
+          <KeyRound className="h-4 w-4" /> سرور TURN اختیاری (برای اینترنت موبایل، VPN و شبکه‌های Symmetric NAT)
         </div>
+        <p className="mb-3 text-[11px] leading-6 text-mute">
+          اگر دانش‌آموزی با اینترنت موبایل (CGNAT)، VPN یا پراکسی وارد می‌شود و نشانگر بالای صفحه روی «حالت پشتیبان» می‌ماند، اتصال مستقیم P2P برقرار نشده است. در این حالت چت و تخته همچنان کار می‌کنند،
+          اما صدا و تصویر زنده و فایل‌های بزرگ (بیش از ۱ مگابایت) به یک سرور TURN نیاز دارند. آدرس را به‌صورت <span dir="ltr" className="font-mono">turn:host:3478</span> یا
+          <span dir="ltr" className="font-mono"> turns:host:5349</span> وارد کنید (چند آدرس را با فاصله یا ویرگول جدا کنید) و نام‌کاربری/رمز همان سرور را بنویسید؛ سپس ذخیره کنید و دوباره وارد کلاس شوید.
+          همین تنظیم باید روی دستگاه‌های همه شرکت‌کنندگان انجام شود (نمونه: coturn یا سرویس‌های TURN رایگان/ارزان).
+        </p>
         <div className="grid gap-2 sm:grid-cols-3">
           <input dir="ltr" className={`${inputCls} font-mono text-xs sm:col-span-3`} placeholder="turn:turn.example.com:3478" value={draft.turnUrl} onChange={(e) => set('turnUrl', e.target.value)} />
           <input dir="ltr" className={`${inputCls} font-mono text-xs sm:col-span-1`} placeholder="username" value={draft.turnUser} onChange={(e) => set('turnUser', e.target.value)} />

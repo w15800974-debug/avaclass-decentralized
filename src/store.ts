@@ -77,6 +77,7 @@ export interface AppState {
   theme: 'dark' | 'light';
   settings: Settings;
   conn: { status: 'idle' | 'connecting' | 'online' | 'offline' | 'denied' | 'error'; detail: string; endpoint: string; kind: string };
+  transport: 'none' | 'p2p' | 'fallback';
   me: PeerInfo | null;
   peers: Record<string, PeerInfo>;
   map: TreeMap | null;
@@ -112,6 +113,7 @@ export const useApp = create<AppState>()((set, get) => ({
   theme: (localStorage.getItem('avaclass:theme') as 'dark' | 'light') || 'dark',
   settings: loadSettings(),
   conn: { status: 'idle', detail: '', endpoint: '', kind: '' },
+  transport: 'none',
   me: null,
   peers: {},
   map: null,
